@@ -9,6 +9,30 @@ function makeContext(): RequestContext {
 }
 
 describe('wrapMethod', () => {
+  it('does not probe mysql2 Query.then when the callback is the completion path', async () => {
+    let thenCalls = 0;
+    const target: Record<string, unknown> = {
+      query(_sql: string, cb: (err: null, rows: unknown[]) => void) {
+        queueMicrotask(() => cb(null, []));
+        return {
+          then() {
+            thenCalls++;
+            throw new Error('mysql2 callback Query is not a Promise');
+          },
+        };
+      },
+    };
+    wrapMethod(target, 'query', 'mysql2');
+
+    const ctx = makeContext();
+    await storage.run(ctx, () => new Promise<void>((resolve) => {
+      (target.query as (sql: string, cb: () => void) => unknown)('SELECT 1', resolve);
+    }));
+
+    expect(thenCalls).toBe(0);
+    expect(ctx.dbCallsDetail.calls).toBe(1);
+  });
+
   it('records actual completion time for callback-style calls, not dispatch time', async () => {
     const target: Record<string, unknown> = {
       query(_sql: string, cb: (err: null, rows: unknown[]) => void) {

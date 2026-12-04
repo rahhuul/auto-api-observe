@@ -81,7 +81,11 @@ export function addField(key: string, value: unknown): void {
 
 /** Records a completed outbound HTTP call on the current request context. */
 export function recordOutboundCall(call: OutboundCall): void {
-  const ctx = storage.getStore();
+  recordOutboundCallOnContext(storage.getStore(), call);
+}
+
+/** Records a completed outbound HTTP call on a context captured at dispatch time. */
+export function recordOutboundCallOnContext(ctx: RequestContext | undefined, call: OutboundCall): void {
   if (!ctx) return;
   if (!ctx.outboundCalls) ctx.outboundCalls = [];
   ctx.outboundCalls.push(call);

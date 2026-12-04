@@ -25,8 +25,8 @@
  */
 
 import { AsyncLocalStorage } from 'async_hooks';
-import { recordDbQueryOnContext, recordOutboundCall, getContext } from './storage';
-import type { DbQuery } from '../types';
+import { recordDbQueryOnContext, recordOutboundCallOnContext, getContext } from './storage';
+import type { DbQuery, RequestContext } from '../types';
 
 type AnyFn = (...args: unknown[]) => unknown;
 
@@ -200,6 +200,12 @@ export function wrapMethod(
       );
     }
 
+    // Callback-style drivers can return command objects that expose a `.then`
+    // method which deliberately throws when called (mysql2 Query). The
+    // callback is the completion signal in this mode; probing `.then()` emits
+    // a driver warning even if the thrown error is caught below.
+    if (hasCallback) return result;
+
     // Some libraries return a non-Promise object that merely *looks*
     // thenable, and throws when a caller treats it like one — either via a
     // `.then` getter that throws on property access, or (mysql2's actual
@@ -224,9 +230,6 @@ export function wrapMethod(
         // Not a real thenable after all — fall through to stream/sync handling.
       }
     }
-
-    // Callback already scheduled to record on completion — don't double-record now.
-    if (hasCallback) return result;
 
     // mysql2's `connection.query(sql).stream()` pattern: no callback, no
     // promise — the command object exposes a `.stream()` method instead.
@@ -305,18 +308,39 @@ function patchPg(): boolean {
 
 function patchMysql2(): boolean {
   const mysql2 = tryRequire('mysql2') as Record<string, unknown> | null;
-  if (!mysql2) return false;
+  const mysql2Promise = tryRequire('mysql2/promise') as Record<string, unknown> | null;
+  if (!mysql2 && !mysql2Promise) return false;
 
-  const Connection = mysql2.Connection as { prototype?: Record<string, unknown> } | undefined;
+  const Connection = mysql2?.Connection as { prototype?: Record<string, unknown> } | undefined;
+  const connectionProto = Connection?.prototype;
 
-  // Only patch Connection.prototype — Pool.prototype.query/execute acquire a
-  // PoolConnection (which `extends Connection`) and call query/execute on
-  // IT internally (see mysql2's lib/base/pool.js), so patching Pool too
-  // double-counts every pooled query — confirmed empirically: a 5,000-query
-  // load test through Pool.execute recorded 10,000 calls. Patching
-  // Connection alone still correctly covers Pool/PromisePool usage since
-  // they always funnel through it.
-  patchPrototype(Connection?.prototype, ['query', 'execute'], 'mysql2');
+  // mysql2/promise pools create BasePoolConnection instances. In current
+  // mysql2 releases those inherit from lib/base/connection, while the public
+  // mysql2.Connection class is only a sibling subclass of that base. Patching
+  // Connection.prototype therefore misses every pooled query. Patch the
+  // shared base prototype so both standalone and pooled connections inherit
+  // the wrapper.
+  const baseProto = connectionProto
+    ? Object.getPrototypeOf(connectionProto) as Record<string, unknown> | null
+    : null;
+  const queryProto = baseProto && typeof baseProto.query === 'function'
+    ? baseProto
+    : connectionProto;
+
+  // Pool and PromisePool funnel through the shared connection base. Patching
+  // this single prototype captures callback, promise, and pooled calls once.
+  patchPrototype(queryProto, ['query', 'execute'], 'mysql2');
+
+  // PromisePool/PromiseConnection are the public objects most apps call.
+  // Capture their returned Promise directly; their internal callback-style
+  // connection call is suppressed by suppressNestedRecording above. This
+  // avoids relying on or probing mysql2's non-Promise Query return object.
+  const PromisePool = mysql2Promise?.PromisePool as
+    { prototype?: Record<string, unknown> } | undefined;
+  const PromiseConnection = mysql2Promise?.PromiseConnection as
+    { prototype?: Record<string, unknown> } | undefined;
+  patchPrototype(PromisePool?.prototype, ['query', 'execute'], 'mysql2');
+  patchPrototype(PromiseConnection?.prototype, ['query', 'execute'], 'mysql2');
   return true;
 }
 
@@ -487,6 +511,102 @@ function maskUrl(raw: string): string {
   }
 }
 
+// Track requests captured at Node's transport layer so the Axios response
+// interceptor below does not record the same HTTP exchange a second time.
+// This transport hook also covers Axios instances that were created before
+// autoInstrument() ran (and instances from nested copies of Axios).
+const transportRecordedRequests = new WeakSet<object>();
+
+function outboundUrl(protocol: string, args: unknown[]): string {
+  const first = args[0];
+  const override = args[1] && typeof args[1] === 'object'
+    ? args[1] as Record<string, unknown>
+    : undefined;
+
+  try {
+    let url: URL;
+    if (first instanceof URL) {
+      url = new URL(first.href);
+    } else if (typeof first === 'string') {
+      url = new URL(first, `${protocol}//localhost`);
+    } else {
+      const options = (first && typeof first === 'object' ? first : {}) as Record<string, unknown>;
+      const host = String(options.hostname ?? options.host ?? 'localhost');
+      const port = options.port ? `:${String(options.port)}` : '';
+      const path = String(options.path ?? '/');
+      url = new URL(`${String(options.protocol ?? protocol)}//${host}${port}${path}`);
+    }
+
+    if (override) {
+      if (override.protocol) url.protocol = String(override.protocol);
+      if (override.hostname ?? override.host) url.hostname = String(override.hostname ?? override.host);
+      if (override.port) url.port = String(override.port);
+      if (override.path) {
+        const path = String(override.path);
+        const parsedPath = new URL(path, url.origin);
+        url.pathname = parsedPath.pathname;
+        url.search = parsedPath.search;
+      }
+    }
+    return url.href;
+  } catch {
+    return typeof first === 'string' ? first : '';
+  }
+}
+
+function patchNodeHttp(moduleId: 'http' | 'https'): boolean {
+  const transport = tryRequire(moduleId) as { request?: AnyFn; get?: AnyFn; __apilens_patched?: boolean } | null;
+  if (!transport || transport.__apilens_patched) return false;
+
+  let patchedAny = false;
+  for (const methodName of ['request', 'get'] as const) {
+    const original = transport[methodName];
+    if (typeof original !== 'function') continue;
+
+    transport[methodName] = function patchedNodeRequest(this: unknown, ...args: unknown[]): unknown {
+      const start = performance.now();
+      const context = getContext();
+      const options = (args[0] && typeof args[0] === 'object' && !(args[0] instanceof URL)
+        ? args[0]
+        : args[1]) as Record<string, unknown> | undefined;
+      const method = String(options?.method ?? 'GET').toUpperCase();
+      const url = outboundUrl(moduleId === 'https' ? 'https:' : 'http:', args);
+      const request = (original as AnyFn).apply(this, args) as {
+        once?: (event: string, listener: (...values: unknown[]) => void) => unknown;
+      };
+
+      if (request && typeof request.once === 'function') {
+        let recorded = false;
+        const record = (status: number): void => {
+          if (recorded || transportRecordedRequests.has(request as object)) return;
+          recorded = true;
+          transportRecordedRequests.add(request as object);
+          recordOutboundCallOnContext(context, {
+            method,
+            url: maskUrl(url),
+            status,
+            latency: Math.round(performance.now() - start),
+          });
+        };
+
+        // Record when response headers arrive. Waiting for body consumption
+        // can lose calls whose client never drains the response stream.
+        request.once('response', (response: unknown) => {
+          const res = response as { statusCode?: number };
+          record(Number(res.statusCode ?? 0));
+        });
+        request.once('error', () => record(0));
+        request.once('close', () => record(0));
+      }
+      return request;
+    };
+    patchedAny = true;
+  }
+
+  if (patchedAny) transport.__apilens_patched = true;
+  return patchedAny;
+}
+
 // ─── Outbound HTTP — axios ────────────────────────────────────────────────────
 
 function patchAxios(): boolean {
@@ -497,28 +617,35 @@ function patchAxios(): boolean {
 
   (interceptors.request as unknown as { use: AnyFn }).use((config: Record<string, unknown>) => {
     config.__apilens_start = performance.now();
+    config.__apilens_context = getContext();
     return config;
   });
 
   (interceptors.response as unknown as { use: AnyFn }).use(
     (response: Record<string, unknown>) => {
       const cfg = response.config as Record<string, unknown> | undefined;
-      recordOutboundCall({
-        method:  String(cfg?.method ?? 'GET').toUpperCase(),
-        url:     maskUrl(String(cfg?.url ?? '')),
-        status:  Number((response as Record<string, unknown>).status ?? 0),
-        latency: Math.round(performance.now() - Number(cfg?.__apilens_start ?? performance.now())),
-      });
+      const request = response.request;
+      if (!request || !transportRecordedRequests.has(request as object)) {
+        recordOutboundCallOnContext((cfg?.__apilens_context as RequestContext | undefined) ?? getContext(), {
+          method:  String(cfg?.method ?? 'GET').toUpperCase(),
+          url:     maskUrl(String(cfg?.url ?? '')),
+          status:  Number((response as Record<string, unknown>).status ?? 0),
+          latency: Math.round(performance.now() - Number(cfg?.__apilens_start ?? performance.now())),
+        });
+      }
       return response;
     },
     (error: Record<string, unknown>) => {
       const cfg = error.config as Record<string, unknown> | undefined;
-      recordOutboundCall({
-        method:   String(cfg?.method ?? 'GET').toUpperCase(),
-        url:      maskUrl(String(cfg?.url ?? '')),
-        status:   Number((error.response as Record<string, unknown> | undefined)?.status ?? 0),
-        latency:  Math.round(performance.now() - Number(cfg?.__apilens_start ?? performance.now())),
-      });
+      const request = error.request;
+      if (!request || !transportRecordedRequests.has(request as object)) {
+        recordOutboundCallOnContext((cfg?.__apilens_context as RequestContext | undefined) ?? getContext(), {
+          method:   String(cfg?.method ?? 'GET').toUpperCase(),
+          url:      maskUrl(String(cfg?.url ?? '')),
+          status:   Number((error.response as Record<string, unknown> | undefined)?.status ?? 0),
+          latency:  Math.round(performance.now() - Number(cfg?.__apilens_start ?? performance.now())),
+        });
+      }
       throw error;
     },
   );
@@ -540,6 +667,7 @@ function patchFetch(): boolean {
     init?:  Parameters<typeof fetch>[1],
   ): Promise<Response> {
     const start  = performance.now();
+    const context = getContext();
     const method = (init?.method ?? 'GET').toUpperCase();
     const url    = typeof input === 'string' ? input
       : input instanceof URL ? input.href
@@ -547,10 +675,10 @@ function patchFetch(): boolean {
 
     try {
       const res = await original(input, init);
-      recordOutboundCall({ method, url: maskUrl(url), status: res.status, latency: Math.round(performance.now() - start) });
+      recordOutboundCallOnContext(context, { method, url: maskUrl(url), status: res.status, latency: Math.round(performance.now() - start) });
       return res;
     } catch (err) {
-      recordOutboundCall({ method, url: maskUrl(url), status: 0, latency: Math.round(performance.now() - start) });
+      recordOutboundCallOnContext(context, { method, url: maskUrl(url), status: 0, latency: Math.round(performance.now() - start) });
       throw err;
     }
   };
@@ -565,6 +693,7 @@ function patchUndici(): boolean {
   const original = undici.fetch as AnyFn;
   undici.fetch = async function patchedUndici(...args: unknown[]): Promise<unknown> {
     const start  = performance.now();
+    const context = getContext();
     const input  = args[0];
     const init   = args[1] as Record<string, unknown> | undefined;
     const method = String(init?.method ?? 'GET').toUpperCase();
@@ -572,67 +701,14 @@ function patchUndici(): boolean {
 
     try {
       const res = await original(...args) as Record<string, unknown>;
-      recordOutboundCall({ method, url: maskUrl(url), status: Number(res.status ?? 0), latency: Math.round(performance.now() - start) });
+      recordOutboundCallOnContext(context, { method, url: maskUrl(url), status: Number(res.status ?? 0), latency: Math.round(performance.now() - start) });
       return res;
     } catch (err) {
-      recordOutboundCall({ method, url: maskUrl(url), status: 0, latency: Math.round(performance.now() - start) });
+      recordOutboundCallOnContext(context, { method, url: maskUrl(url), status: 0, latency: Math.round(performance.now() - start) });
       throw err;
     }
   };
   (undici.fetch as AnyFn & { __apilens: boolean }).__apilens = true;
-  return true;
-}
-
-/**
- * node-fetch v2's `module.exports` IS the fetch function itself (not an
- * object with a `.fetch` property like undici) — `.default` and
- * `.Headers`/`.Request`/`.Response` are just properties attached to that
- * same function. That means this patch only takes effect for code that
- * requires('node-fetch') *after* this has run, or that re-reads `.default`
- * on every call instead of caching it in a local variable — a consumer
- * that already did `const fetch = require('node-fetch')` before
- * autoInstrument() ran keeps its own reference to the original, unpatched
- * function, the same limitation that defers drizzle-orm/postgres-js
- * support (no shared prototype to patch; everything is a captured closure).
- */
-function patchNodeFetch(): boolean {
-  const nodeFetch = tryRequire('node-fetch') as (AnyFn & { __apilens?: boolean; default?: AnyFn }) | null;
-  if (typeof nodeFetch !== 'function' || nodeFetch.__apilens) return false;
-
-  const original = nodeFetch;
-
-  const patched = async function patchedNodeFetch(...args: unknown[]): Promise<unknown> {
-    const start  = performance.now();
-    const input  = args[0];
-    const init   = args[1] as Record<string, unknown> | undefined;
-    const method = String(init?.method ?? 'GET').toUpperCase();
-    const url    = typeof input === 'string' ? input : String((input as Record<string, unknown>)?.href ?? (input as Record<string, unknown>)?.url ?? input);
-
-    try {
-      const res = await original(...args) as Record<string, unknown>;
-      recordOutboundCall({ method, url: maskUrl(url), status: Number(res.status ?? 0), latency: Math.round(performance.now() - start) });
-      return res;
-    } catch (err) {
-      recordOutboundCall({ method, url: maskUrl(url), status: 0, latency: Math.round(performance.now() - start) });
-      throw err;
-    }
-  } as AnyFn & Record<string, unknown>;
-
-  Object.assign(patched, original); // carry over Headers/Request/Response/FetchError/AbortError
-  patched.default = patched;
-  patched.__apilens = true;
-
-  // Best-effort: update the live require cache entry so a *subsequent*
-  // require('node-fetch') elsewhere in the process picks up the patched
-  // function instead of the original.
-  try {
-    const resolved = require.resolve('node-fetch');
-    const cached = require.cache[resolved];
-    if (cached) cached.exports = patched;
-  } catch {
-    // ignore — best effort only
-  }
-
   return true;
 }
 
@@ -673,10 +749,11 @@ export function autoInstrument(includeOutbound = false): InstrumentResult {
   }
 
   if (includeOutbound) {
+    try { if (patchNodeHttp('http'))  patched.push('http');  } catch {}
+    try { if (patchNodeHttp('https')) patched.push('https'); } catch {}
     try { if (patchAxios())  patched.push('axios');  } catch {}
     try { if (patchFetch())  patched.push('fetch');  } catch {}
     try { if (patchUndici())    patched.push('undici');     } catch {}
-    try { if (patchNodeFetch()) patched.push('node-fetch'); } catch {}
   }
 
   return { patched, total: patched.length };

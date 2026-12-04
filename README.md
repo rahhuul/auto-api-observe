@@ -305,7 +305,7 @@ avg calls/req: 21    ← one route firing 21 queries per request is your N+1
 
 ## Outbound HTTP Tracking
 
-Automatically tracks outbound HTTP calls your server makes — `fetch`, Axios, and Undici:
+Automatically tracks outbound HTTP calls made with `fetch`, Axios, Undici, `node-fetch`, and Node's `http`/`https` transports. The transport hooks also cover SDKs that create their own Axios instances:
 
 ```js
 observe({
@@ -321,7 +321,7 @@ observe({
 ]
 ```
 
-Sensitive query parameters (`token`, `api_key`, `password`, `secret`, etc.) are stripped from URLs automatically.
+Sensitive query parameters (`token`, `api_key`, `password`, `secret`, etc.) are redacted in URLs automatically.
 
 ---
 
@@ -517,7 +517,7 @@ observe({
   autoInstrument: true,         // auto-patch DB libraries (default: true)
 
   // Outbound HTTP
-  autoInstrumentOutbound: true, // track fetch/axios/undici calls (default: true)
+  autoInstrumentOutbound: true, // track outbound HTTP calls (default: true)
 
   // Process monitoring
   processMetrics: 30000,        // interval ms, or false to disable (default: 30000)

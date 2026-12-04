@@ -15,6 +15,14 @@ function getIp(req: Request): string {
   return req.socket?.remoteAddress ?? req.ip ?? 'unknown';
 }
 
+/** Build a stable route label that includes any Express router mount prefix. */
+export function normalizeExpressRoute(baseUrl: string, requestPath: string, routePath?: string): string {
+  const mountedRoute = routePath
+    ? `${baseUrl}${routePath === '/' ? '' : routePath}`
+    : `${baseUrl}${requestPath}`;
+  return mountedRoute || '/';
+}
+
 /**
  * Creates an Express `RequestHandler` that auto-instruments all routes with
  * request tracing, DB profiling, outbound HTTP tracking, and real-time metrics.
@@ -60,7 +68,11 @@ export function createExpressMiddleware(options: ObservabilityOptions = {}): Req
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       (res as any).end = function patchedEnd(...args: any[]): Response {
         const baseUrl      = (req as Request & { baseUrl?: string }).baseUrl ?? '';
-        const route        = req.route?.path ?? ((baseUrl + req.path) || req.path);
+        // `req.route.path` is local to the current router. Include baseUrl so
+        // mounted routers such as app.use('/api/admins', router) are not all
+        // grouped under `/` or `/:id` in the dashboard.
+        const routePath    = typeof req.route?.path === 'string' ? req.route.path : undefined;
+        const route        = normalizeExpressRoute(baseUrl, req.path, routePath);
         const requestSize  = parseInt(req.headers['content-length'] ?? '0', 10) || undefined;
         const responseSize = parseInt((res.getHeader('content-length') as string) ?? '0', 10) || undefined;
         const entry        = buildEntry(opts, context, req.method, route, req.path, res.statusCode, getIp(req), req.headers['user-agent'], { requestSize, responseSize });

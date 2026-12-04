@@ -37,7 +37,7 @@ export interface ObservabilityOptions {
   autoInstrument?: boolean;
 
   /**
-   * Auto-patch outbound HTTP clients (axios, native fetch, undici).
+   * Auto-patch outbound HTTP clients (Axios, native fetch, Node http/https, undici, node-fetch).
    * Tracks method, masked URL, status, and latency of every outbound call.
    * @default true
    */

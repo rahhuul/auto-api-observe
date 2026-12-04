@@ -157,6 +157,27 @@ describe('createExpressMiddleware — callbacks', () => {
   });
 });
 
+describe('createExpressMiddleware — mounted router labels', () => {
+  it('includes the router mount prefix when recording the route', async () => {
+    const entries: string[] = [];
+    const app = express();
+    const admins = express.Router();
+    app.use(createExpressMiddleware({
+      apiKey: 'test_key',
+      logger: false,
+      onResponse: (entry) => entries.push(entry.route),
+    }));
+    admins.get('/', (_req, res) => res.json({ ok: true }));
+    app.use('/api/admins', admins);
+    const server = await startServer(app);
+
+    const res = await request(server, { path: '/api/admins' });
+    expect(res.status).toBe(200);
+    expect(entries).toEqual(['/api/admins']);
+    server.close();
+  });
+});
+
 describe('createExpressMiddleware — slow threshold', () => {
   let server: http.Server;
 
